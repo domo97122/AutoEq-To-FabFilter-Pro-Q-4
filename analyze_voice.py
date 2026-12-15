@@ -710,7 +710,7 @@ def design_chain(m: Measurement) -> tuple[list[Band], list[str]]:
     c_lo, c_hi = m.corps["zone_carton_hz"]
     centre_carton = float(np.clip(round(math.sqrt(c_lo * c_hi)), 200, 900))
     if mud > 6.0:
-        bands.append(Band("Anti-carton (bas-médiums)", centre_carton, -2.5, 1.0,
+        bands.append(Band("Anti-carton (bas-médiums)", centre_carton, 0.0, 1.0,
                           "Bell", "Dynamic EQ", dynamique_db=-2.5,
                           seuil_db=round(m.niveau_moyen_dbfs + 2),
                           note=f"index carton {mud:+.1f} dB entre {c_lo}-{c_hi} Hz : "
@@ -728,7 +728,8 @@ def design_chain(m: Measurement) -> tuple[list[Band], list[str]]:
     for b in m.zones["piece"]:
         cut = -float(np.clip(b["excess_db"] * 0.6, 1.0, 6.0))
         dyn = b.get("delta_niveau_db", 0.0) > DELTA_NIVEAU_DYNAMIC_DB
-        bands.append(Band("Anti-résonance de pièce", round(b["freq"]), cut,
+        bands.append(Band("Anti-résonance de pièce", round(b["freq"]),
+                          0.0 if dyn else cut,
                           round(min(b["q"], 9.0), 1), "Bell",
                           "Dynamic EQ" if dyn else "Statique",
                           dynamique_db=round(cut, 1) if dyn else 0.0,
@@ -742,7 +743,8 @@ def design_chain(m: Measurement) -> tuple[list[Band], list[str]]:
     for b in m.zones["mediums"]:
         cut = -float(np.clip(b["excess_db"] * 0.6, 1.0, 5.0))
         dyn = b.get("delta_niveau_db", 0.0) > DELTA_NIVEAU_DYNAMIC_DB
-        bands.append(Band("Nasalité / agressivité", round(b["freq"]), cut,
+        bands.append(Band("Nasalité / agressivité", round(b["freq"]),
+                          0.0 if dyn else cut,
                           round(min(b["q"], 8.0), 1), "Bell",
                           "Dynamic EQ" if dyn else "Statique",
                           dynamique_db=round(cut, 1) if dyn else 0.0,
@@ -756,7 +758,7 @@ def design_chain(m: Measurement) -> tuple[list[Band], list[str]]:
     if s.get("freq") and s.get("excess_db", 0) > 1.5:
         cut = -float(np.clip(s["excess_db"] * 0.7, 1.5, 6.0))
         broad = s["q"] < 1.2
-        bands.append(Band("De-esseur (sibilances)", round(s["freq"]), cut,
+        bands.append(Band("De-esseur (sibilances)", round(s["freq"]), 0.0,
                           round(min(max(s["q"], 0.9), 6.0), 1),
                           "High Shelf" if broad else "Bell",
                           "Spectral Dynamics" if broad else "Dynamic EQ",
@@ -926,7 +928,13 @@ def render(m: Measurement, bands: list[Band], notes: list[str]) -> str:
     A("| N° | Rôle | Fréquence | Gain | Q | Type & pente | Mode Pro-Q 4 |")
     A("|----|------|-----------|------|---|--------------|--------------|")
     for b in bands:
-        gain = "—" if is_cut(b.ftype) else f"{b.gain:+.1f} dB"
+        if is_cut(b.ftype):
+            gain = "—"
+        elif b.mode != "Statique":
+            # le gain statique reste à 0 : la profondeur est portée par la plage
+            gain = f"0 / {b.dynamique_db:+.1f} (plage)"
+        else:
+            gain = f"{b.gain:+.1f} dB"
         q = f"{b.q:.2f}".replace(".", ",")
         A(f"| {b.n} | {b.role} | {b.freq:.0f} Hz | {gain} | {q} | "
           f"{b.ftype} | {mode_cell(b)} |")
@@ -962,30 +970,143 @@ def render(m: Measurement, bands: list[Band], notes: list[str]) -> str:
     return "\n".join(L)
 
 
-def export_ffp(bands: list[Band], path: str, name: str = "", author: str = "") -> None:
-    """Écrit un preset .ffp exploitable par Pro-Q 4 (mêmes conversions que converter.py).
+# --- Encodages vérifiés du format .ffp de Pro-Q 4 (v4.1.3) ------------------ #
+# Table des pentes : l'index est un flottant 0..10 (interpolation possible).
+SLOPE_DB = [6, 12, 18, 24, 30, 36, 48, 72, 96]
+# Table des formes (index entier) : 0 Bell, 1 Low Shelf, 2 Low Cut,
+# 3 High Shelf, 4 High Cut, 5 Notch, 6 Band Pass, 7 Tilt Shelf...
+SHAPE_CODE = {"Bell": 0, "Low Shelf": 1, "Low Cut": 2, "High Shelf": 3, "High Cut": 4}
+Q_MIN, Q_MAX = 0.025, 40.0
+# Seuil dynamique : valeur normalisée, avec 1.0 = "Auto" et 0.5 = -30 dB.
+_THRESHOLD_ANCHORS = [(0.0, -90.0), (0.25, -45.0), (0.5, -30.0), (0.75, -15.0)]
 
-    Seules les bandes statiques y figurent : le format .ffp de ce dépôt ne décrit
-    pas les paramètres dynamiques (plage, seuil). Les bandes Dynamic EQ et
-    Spectral Dynamics sont donc à recréer à la main d'après le tableau.
+
+def q_to_proq4(q: float) -> float:
+    """Q -> valeur normalisée (échelle logarithmique 0.025 .. 40)."""
+    q = max(Q_MIN, min(Q_MAX, float(q)))
+    return (math.log(q) - math.log(Q_MIN)) / (math.log(Q_MAX) - math.log(Q_MIN))
+
+
+def q_from_proq4(v: float) -> float:
+    return math.exp(math.log(Q_MIN) + v * (math.log(Q_MAX) - math.log(Q_MIN)))
+
+
+def slope_to_index(db_per_octave: float) -> float:
+    """6/12/18/24... dB/oct -> index de pente (flottant, interpolable)."""
+    best = min(range(len(SLOPE_DB)), key=lambda i: abs(SLOPE_DB[i] - db_per_octave))
+    if abs(SLOPE_DB[best] - db_per_octave) < 1e-6 or best == len(SLOPE_DB) - 1:
+        return float(best)
+    nxt = best + 1
+    frac = (db_per_octave - SLOPE_DB[best]) / (SLOPE_DB[nxt] - SLOPE_DB[best])
+    return best + max(0.0, min(1.0, frac))
+
+
+def threshold_to_proq4(dbfs: float) -> float:
+    """Seuil en dBFS -> valeur normalisée du fichier .ffp."""
+    if dbfs <= _THRESHOLD_ANCHORS[0][1]:
+        return 0.0
+    if dbfs >= _THRESHOLD_ANCHORS[-1][1]:
+        return _THRESHOLD_ANCHORS[-1][0]
+    for (n0, d0), (n1, d1) in zip(_THRESHOLD_ANCHORS, _THRESHOLD_ANCHORS[1:]):
+        if d0 <= dbfs <= d1:
+            return n0 + (dbfs - d0) / (d1 - d0) * (n1 - n0)
+    return 0.5
+
+
+def threshold_from_proq4(value: float) -> float | str:
+    if value >= 0.999:
+        return "Auto"
+    for (n0, d0), (n1, d1) in zip(_THRESHOLD_ANCHORS, _THRESHOLD_ANCHORS[1:]):
+        if n0 <= value <= n1:
+            return d0 + (value - n0) / (n1 - n0) * (d1 - d0)
+    return -90.0
+
+
+def _num(v: float) -> str:
+    """Format numérique proche des fichiers Pro-Q 4 (0.0, 2.0, 9.96578...)."""
+    if abs(v - round(v)) < 1e-9:
+        return f"{v:.1f}"
+    return f"{v:.10g}"
+
+
+def export_ffp(bands: list[Band], path: str, name: str = "", author: str = "",
+               description: str = "", slope_override: float | None = None) -> None:
+    """Écrit un preset .ffp complet (bandes statiques ET dynamiques).
+
+    Les encodages proviennent du format vérifié de Pro-Q 4 :
+      fréquence = log2(Hz) ; gain = dB bruts ; Q = normalisé log 0.025..40 ;
+      seuil = normalisé (0.5 = -30 dB, 1.0 = Auto) ; plage dynamique = dB signés.
+    Pour une bande dynamique, le gain statique reste à 0 et c'est la plage qui
+    porte la profondeur : le gain effectif au dessus du seuil vaut Gain + Plage
+    (convention observée sur des presets réels).
     """
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from converter import EQPreset, Filter, eq_preset_to_ffp  # type: ignore
+    lines = ["[Preset]", "Signature=FQ4p", "Version=4"]
+    if author:
+        lines.append(f"Author={author}")
+    if description:
+        lines.append(f"Description={description}")
+    lines.append("")
+    lines.append("[Parameters]")
 
-    static = [b for b in bands if b.mode == "Statique"]
-    dynamiques = [b for b in bands if b.mode != "Statique"]
-    filters = []
-    for b in static:
-        gain = 0.0 if is_cut(b.ftype) else b.gain
-        filters.append(Filter(True, ffp_code(b.ftype), float(b.freq), float(gain), float(b.q)))
-    preset = EQPreset(preamp=0.0, filters=filters, name=name, author=author, tags="Voice")
-    Path(path).write_text(eq_preset_to_ffp(preset), encoding="utf-8")
-    print(f"✓ Preset Pro-Q 4 écrit : {path} ({len(filters)} bandes statiques)")
-    if dynamiques:
-        print("  À régler à la main dans Pro-Q 4 (non décrit par le .ffp) :")
-        for b in dynamiques:
-            print(f"    - bande {b.n} : {b.role} {b.freq:.0f} Hz, {b.mode}, "
-                  f"plage {b.dynamique_db:+.1f} dB, seuil ≈ {b.seuil_db} dBFS")
+    for i in range(1, 25):
+        b = bands[i - 1] if i <= len(bands) else None
+        p: dict[str, str] = {
+            "Used": "0.0", "Enabled": "0.0", "Frequency": "9.965784072875977",
+            "Gain": "0.0", "Q": "0.5", "Shape": "0.0", "Slope": "2.0",
+            "Stereo Placement": "2.0", "Speakers": "1.0",
+            "Dynamic Range": "0.0", "Dynamics Enabled": "1.0", "Dynamics Auto": "1.0",
+            "Threshold": "0.6666666865348816", "Attack": "50.0", "Release": "50.0",
+            "External Side Chain": "0.0", "Side Chain Filtering": "0.0",
+            "Side Chain Low Frequency": "3.321928024291992",
+            "Side Chain High Frequency": "14.287712097167969",
+            "Side Chain Audition": "0.0", "Spectral Enabled": "0.0",
+            "Spectral Density": "50.0", "Solo": "0.0", "Spectral Tilt": "0.0",
+        }
+        if b is not None:
+            shape = short_type(b.ftype)
+            slope_db = slope_override
+            if slope_db is None and is_cut(b.ftype):
+                slope_db = float(b.ftype.split()[-2])  # "Low Cut 18 dB/oct" -> 18
+            p.update({
+                "Used": "1.0", "Enabled": "1.0",
+                "Frequency": _num(math.log2(float(b.freq))),
+                "Gain": _num(0.0 if b.mode != "Statique" else float(b.gain)),
+                "Q": _num(q_to_proq4(b.q)),
+                "Shape": _num(float(SHAPE_CODE[shape])),
+                "Slope": _num(slope_to_index(slope_db if slope_db else 18.0)),
+            })
+            if b.mode in ("Dynamic EQ", "Spectral Dynamics"):
+                p["Dynamics Enabled"] = "1.0"
+                p["Dynamics Auto"] = "0.0"          # 0 = seuil explicite
+                p["Threshold"] = _num(threshold_to_proq4(float(b.seuil_db or -30.0)))
+                p["Dynamic Range"] = _num(float(b.dynamique_db))
+                if b.mode == "Spectral Dynamics":
+                    p["Spectral Enabled"] = "1.0"
+                    p["Spectral Density"] = _num(float(b.densite or 50))
+        for key in sorted(p):
+            lines.append(f"Band {i} {key}={p[key]}")
+
+    lines += [
+        "Processing Mode=0.0", "Processing Resolution=1.0", "Character=0.0",
+        "Gain Scale=1.0", "Output Level=0.0", "Output Pan=0.0", "Output Pan Mode=0.0",
+        "Bypass=0.0", "Output Invert Phase=0.0", "Auto Gain=0.0",
+        "Analyzer Show Pre-Processing=1.0", "Analyzer Show Post-Processing=0.0",
+        "Analyzer Show External Spectrum=0.0", "Analyzer External Spectrum=-1.0",
+        "Analyzer Range=1.0", "Analyzer Resolution=2.0", "Analyzer Speed=2.0",
+        "Analyzer Tilt=3.0", "Analyzer Freeze=0.0", "Analyzer Show Collisions=1.0",
+        "Spectrum Grab=1.0", "Display Range=2.0", "Receive Midi=0.0", "Solo Gain=0.0",
+        "",
+    ]
+    Path(path).write_text("\n".join(lines), encoding="utf-8")
+
+    n_dyn = sum(1 for b in bands if b.mode != "Statique")
+    print(f"✓ Preset Pro-Q 4 écrit : {path} "
+          f"({len(bands)} bandes dont {n_dyn} dynamique(s))")
+    for b in bands:
+        if b.mode != "Statique":
+            print(f"    - bande {b.n} : {b.role} {b.freq:.0f} Hz — {b.mode}, "
+                  f"seuil {b.seuil_db} {'dBFS' if isinstance(b.seuil_db, (int, float)) else ''}, "
+                  f"plage {b.dynamique_db:+.1f} dB")
 
 
 # --------------------------------------------------------------------------- #
@@ -1016,7 +1137,8 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.json).write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"✓ Mesures écrites dans {args.json}")
     if args.ffp:
-        export_ffp(bands, args.ffp, name=Path(args.audio).stem, author=args.author)
+        export_ffp(bands, args.ffp, name=Path(args.audio).stem, author=args.author,
+                   description=f"Analyse spectrale de {Path(args.audio).name}")
     return 0
 
 

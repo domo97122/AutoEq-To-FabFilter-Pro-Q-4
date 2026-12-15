@@ -176,20 +176,64 @@ def main() -> int:
     print(f"  [{'OK ' if hpf_ok else 'ÉCHEC'}] Coupe-bas toujours présente")
     results.append(hpf_ok)
 
-    # --- aller-retour .ffp : le preset doit contenir les bonnes bandes ---
-    from analyze_voice import export_ffp
+    # --- aller-retour .ffp : écrire puis RELIRE le preset ---
+    from analyze_voice import (SHAPE_CODE, export_ffp, q_from_proq4,
+                               slope_to_index, threshold_from_proq4)
 
     ffp = Path("/tmp/test_voix.ffp")
-    export_ffp(bn, str(ffp), name="test")
+    export_ffp(bn, str(ffp), name="test", description="autotest")
     txt = ffp.read_text(encoding="utf-8")
-    statiques = [b for b in bn if b.mode == "Statique"]
-    shape_ok = "Band 1 Shape=2" in txt          # 1re bande = Low Cut
-    freq_ok = all(
-        abs(float(txt.split(f"Band {b.n} Frequency=")[1].split("\n")[0]) - np.log2(b.freq)) < 1e-6
-        for b in statiques)
-    ffp_ok = shape_ok and freq_ok and len(statiques) >= 2
-    print(f"  [{'OK ' if ffp_ok else 'ÉCHEC'}] Preset .ffp : Low Cut en shape 2, "
-          f"{len(statiques)} bandes statiques, fréquences conformes")
+    P = {}
+    for line in txt.splitlines():
+        if "=" in line and not line.startswith("["):
+            k, v = line.split("=", 1)
+            P[k.strip()] = v.strip()
+
+    def band(i, key):
+        return P[f"Band {i} {key}"]
+
+    ok_all, details = True, []
+    for b in bn:
+        assert float(band(b.n, "Used")) == 1.0
+        f_dec = 2 ** float(band(b.n, "Frequency"))
+        gain_dec = float(band(b.n, "Gain"))
+        q_dec = q_from_proq4(float(band(b.n, "Q")))
+        shape_dec = int(round(float(band(b.n, "Shape"))))
+        ok_f = abs(f_dec - b.freq) / b.freq < 1e-4
+        ok_g = abs(gain_dec - (0.0 if b.mode != "Statique" else b.gain)) < 1e-6
+        ok_q = abs(q_dec - b.q) / max(b.q, 1e-9) < 1e-3
+        ok_s = shape_dec == SHAPE_CODE[b.ftype.split(" 18")[0]
+                                      if b.ftype.startswith(("Low Cut", "High Cut"))
+                                      else b.ftype.rsplit(" ", 1)[0]
+                                      if not b.ftype.startswith(("Low Cut", "High Cut"))
+                                      else "Low Cut"]
+        ok_all &= ok_f and ok_g and ok_q and ok_s
+        if not (ok_f and ok_g and ok_q and ok_s):
+            details.append(f"bande {b.n}: f {f_dec:.0f}/{b.freq} g {gain_dec:+.2f}/{b.gain:+.2f}")
+
+    # pente de la première bande (Low Cut) = 18 dB/oct -> index 2
+    slope_dec = float(band(1, "Slope"))
+    slope_ok = abs(slope_dec - slope_to_index(18.0)) < 1e-9
+
+    # bande dynamique : seuil explicite (Auto = 0), plage négative, seuil relu correct
+    dyn = [b for b in bn if b.mode != "Statique"]
+    dyn_ok = True
+    if dyn:
+        d = dyn[0]
+        dyn_ok = (float(band(d.n, "Dynamics Auto")) == 0.0
+                  and float(band(d.n, "Dynamic Range")) < 0
+                  and abs(threshold_from_proq4(float(band(d.n, "Threshold")))
+                          - (d.seuil_db or 0)) < 1.5)
+        details.append(f"dyn bande {d.n}: seuil relu "
+                       f"{threshold_from_proq4(float(band(d.n, 'Threshold'))):.1f} dB")
+
+    ffp_ok = ok_all and slope_ok and dyn_ok
+    print(f"  [{'OK ' if ffp_ok else 'ÉCHEC'}] Preset .ffp relu : "
+          f"{len(bn)} bandes, Low Cut shape={int(float(band(1,'Shape')))}, "
+          f"pente={int(slope_dec)} ({18} dB/oct), "
+          f"{len(dyn)} dynamique(s) avec seuil explicite")
+    if details:
+        print("        " + " | ".join(details))
     results.append(ffp_ok)
 
     # --- voix aiguë : ne jamais couper la fondamentale ---
