@@ -60,8 +60,8 @@ GRID_POINTS_PER_OCT = 48
 # Seuils d'interprétation (documentés, utilisés dans le diagnostic).
 EXCESS_MIN_DB = 1.5       # en dessous : on considère que ce n'est pas un défaut audible
 EXCESS_STRONG_DB = 3.0    # au dessus : défaut franc
-VARIABILITY_DYNAMIC_DB = 2.5   # variabilité trame (p90-p10) au delà de laquelle
-                               # un traitement dynamique est préférable au statique
+DELTA_NIVEAU_DYNAMIC_DB = 3.0  # écart d'excès entre trames fortes et calmes
+                               # au delà duquel Dynamic EQ est préférable au statique
 
 
 # --------------------------------------------------------------------------- #
@@ -344,6 +344,15 @@ def find_bumps(curve: np.ndarray, grid: np.ndarray, lo: float, hi: float,
     return out
 
 
+def excess_at(mean_psd: np.ndarray, freqs: np.ndarray, grid: np.ndarray,
+              f: float, width_oct: float = 1.0 / 12.0) -> float:
+    """Excès (bosse) à une fréquence donnée, pour un spectre moyen quelconque."""
+    db = 10.0 * np.log10(mean_psd + EPS)
+    g = np.interp(np.log2(grid), np.log2(np.maximum(freqs, 1e-9)), db)
+    exc = frac_octave_smooth(grid, g, width_oct) - frac_octave_smooth(grid, g, 1.0)
+    return float(exc[int(np.argmin(np.abs(grid - f)))])
+
+
 def resonance_zones(ltas_grid_db: np.ndarray, excess: np.ndarray, grid: np.ndarray,
                     x: np.ndarray, sr: int, f0_hint: float = 0.0) -> tuple[dict, str]:
     """Détecte les résonances entre 200 Hz et 4 kHz.
@@ -384,6 +393,21 @@ def resonance_zones(ltas_grid_db: np.ndarray, excess: np.ndarray, grid: np.ndarr
                 b["excess_db"] = float(0.5 * (b["excess_lisse_db"] + b["excess_harmoniques_db"]))
         b["resolution"] = "±1/12 oct (peigne F0 sous 600 Hz)"
 
+    # Une bosse située sur la fondamentale (ou l'un de ses harmoniques) n'est pas
+    # un défaut de pièce : c'est la voix elle-même. La couper amaigrit la prise.
+    gardees, ecartees = [], []
+    for b in piece:
+        k = round(b["freq"] / f0) if f0 > 0 else 0
+        # tolérance plus large sur la fondamentale : la hauteur bouge au cours
+        # de la prise, une bosse à 8 % de F0 est encore la voix, pas la pièce.
+        tol = 0.14 if k == 1 else 0.08
+        if k >= 1 and abs(b["freq"] - k * f0) / (k * f0) < tol:
+            b["ecartee_car"] = f"harmonique n°{k} de F0 ({k * f0:.0f} Hz)"
+            ecartees.append(b)
+        else:
+            gardees.append(b)
+    piece = gardees
+
     # --- zone 600 Hz - 4 kHz : enveloppe LPC (insensible au peigne) ---
     try:
         f_env, env_db = lpc_envelope(x, sr)
@@ -399,7 +423,8 @@ def resonance_zones(ltas_grid_db: np.ndarray, excess: np.ndarray, grid: np.ndarr
         bas_med = find_bumps(excess, grid, 600, 1000, min_prom=2.0, max_n=2)
         meds = find_bumps(excess, grid, 1000, 4000, min_prom=2.0, max_n=3)
         methode = "LTAS seul (repli)"
-    return {"piece": piece, "bas_mediums": bas_med, "mediums": meds}, methode
+    return ({"piece": piece, "bas_mediums": bas_med, "mediums": meds,
+             "ecartees_harmoniques": ecartees}, methode)
 
 
 # --------------------------------------------------------------------------- #
@@ -474,20 +499,40 @@ def measure(path: str | Path, voice: str = "auto") -> Measurement:
     # --- zones de défauts (enveloppe LPC = insensible au peigne harmonique) ---
     zones, methode = resonance_zones(ltas_grid, excess, grid, x, sr, f0_hint=f0)
 
-    # variabilité temporelle de chaque bosse -> statique ou dynamique ?
-    rel_level = frame_rms_db[active]
+    # Variabilité temporelle de chaque bosse -> Statique ou Dynamic EQ ?
+    # On ne compare PAS le niveau de la bande au niveau global (cela mesure
+    # surtout la dynamique des voyelles) mais la bosse à ses deux bandes
+    # flanquantes : on isole ainsi "à quel point la résonance ressort", trame
+    # par trame. Une résonance permanente = statique ; une résonance qui ne
+    # ressort que sur certaines voyelles = dynamique.
+    # Deux tiers de trames par niveau : si la bosse grandit quand la voix monte,
+    # c'est une résonance dépendante du niveau -> Dynamic EQ (le seuil sert alors
+    # à ne traiter que les voyelles fortes). Si elle est identique dans les deux
+    # groupes, c'est une caractéristique permanente -> Statique.
+    rms_act = frame_rms_db[active]
+    q_lo, q_hi = np.percentile(rms_act, 10), np.percentile(rms_act, 35)
+    l_lo, l_hi = np.percentile(rms_act, 65), np.percentile(rms_act, 90)
+    quiet = (rms_act >= q_lo) & (rms_act <= q_hi)
+    loud = (rms_act >= l_lo) & (rms_act <= l_hi)
+    psd_quiet = psd[active][quiet].mean(axis=0) if quiet.sum() >= 5 else None
+    psd_loud = psd[active][loud].mean(axis=0) if loud.sum() >= 5 else None
+
     for zone, bumps in zones.items():
+        if zone == "ecartees_harmoniques":
+            continue
         for b in bumps:
-            # ±1/3 d'octave : assez large pour couvrir plusieurs harmoniques,
-            # sinon la mesure trame par trame tombe dans un creux du peigne et
-            # la résonance semble clignoter (faux positif "dynamique").
-            half = b["freq"] / 2 ** (1 / 3)
-            dbl = b["freq"] * 2 ** (1 / 3)
-            series = band_series_db(psd[active], freqs, half, dbl)
-            rel = series - rel_level           # niveau de bande relatif au niveau global
-            b["variabilite_db"] = float(np.percentile(rel, 90) - np.percentile(rel, 10))
-            b["median_rel_db"] = float(np.median(rel))
-            b["seuil_bande_dbfs"] = float(np.percentile(series, 65))
+            f = b["freq"]
+            core = band_series_db(psd[active], freqs, f / 2 ** (1 / 3), f * 2 ** (1 / 3))
+            b["seuil_bande_dbfs"] = float(np.percentile(core, 65))
+            b["niveau_bande_db"] = float(np.median(core))
+            if psd_quiet is not None and psd_loud is not None:
+                e_q = excess_at(psd_quiet, freqs, grid, f)
+                e_l = excess_at(psd_loud, freqs, grid, f)
+                b["excess_calme_db"] = e_q
+                b["excess_fort_db"] = e_l
+                b["delta_niveau_db"] = float(e_l - e_q)
+            else:
+                b["delta_niveau_db"] = 0.0
 
     # --- sibilances 5-9 kHz sur les trames de fricatives ---
     sib_series = band_series_db(psd[active], freqs, 5000, 9000)
@@ -562,13 +607,32 @@ def measure(path: str | Path, voice: str = "auto") -> Measurement:
     # bande passante du codec, et un shelf ne ferait que remonter du souffle.
     air["mesurable"] = bool(air["coupure_bande_hz"] and air["coupure_bande_hz"] > 10500)
 
-    # --- corps du bas vs carton ---
-    e_low = band_power_db(power_ltas, freqs, 80, 160)
-    e_mud = band_power_db(power_ltas, freqs, 220, 550)
+    # --- corps du bas vs carton : bandes définies RELATIVEMENT À F0 ---
+    # Une bande fixe 80-160 / 220-550 n'a de sens que pour une voix masculine
+    # grave. Sur une voix à F0 = 280 Hz, 80-160 Hz est vide par nature (aucune
+    # fondamentale) et 220-550 Hz CONTIENT la fondamentale : couper là amaigrit
+    # la voix au lieu de retirer du carton.
+    corps_lo, corps_hi = 0.85 * f0_used, 1.6 * f0_used
+    carton_lo, carton_hi = 1.6 * f0_used, 3.2 * f0_used
+    e_corps = band_power_db(power_ltas, freqs, corps_lo, corps_hi)
+    e_carton = band_power_db(power_ltas, freqs, carton_lo, carton_hi)
+    # contenu réellement présent dans le grave (rumble / proximité)
+    peak_db = float(np.max(ltas_db_at_bins[(freqs >= 200) & (freqs <= 4000)]))
+    bas_db = band_power_db(power_ltas, freqs, 50, 150)
+    rolloff = None
+    usable_low = ltas_db_at_bins > peak_db - 35
+    idx_low = np.flatnonzero((freqs >= 45) & (freqs <= 400) & usable_low)
+    if len(idx_low):
+        rolloff = float(freqs[idx_low[0]])
     corps = {
-        "niveau_80_160_db": e_low,
-        "niveau_220_550_db": e_mud,
-        "mud_index_db": float(e_mud - e_low),
+        "zone_corps_hz": [round(float(corps_lo)), round(float(corps_hi))],
+        "zone_carton_hz": [round(float(carton_lo)), round(float(carton_hi))],
+        "niveau_corps_db": float(e_corps),
+        "niveau_carton_db": float(e_carton),
+        "mud_index_db": float(e_carton - e_corps),
+        "niveau_50_150_db": float(bas_db),
+        "ecart_grave_au_pic_db": float(bas_db - peak_db),
+        "rolloff_bas_hz": rolloff,
         "niveau_500_1k_db": band_power_db(power_ltas, freqs, 500, 1000),
         "niveau_1k_4k_db": band_power_db(power_ltas, freqs, 1000, 4000),
         "presence_index_db": float(band_power_db(power_ltas, freqs, 2000, 4000)
@@ -627,48 +691,65 @@ def design_chain(m: Measurement) -> tuple[list[Band], list[str]]:
     noisy = snr < 25.0
 
     # --- 1. Coupe-bas : sous la fondamentale, jamais dedans ---
-    hpf = float(np.clip(round(f0 * 0.72 / 5) * 5, 55, 130))
+    # La coupe est calculée sur F0 *et* sur le contenu réellement présent :
+    # inutile de couper à 130 Hz une voix dont le grave s'arrête déjà à 200 Hz,
+    # et dangereux de couper près d'une fondamentale à 280 Hz.
+    rolloff = m.corps.get("rolloff_bas_hz")
+    if rolloff and rolloff > 150:
+        hpf = 70.0
+        note_hpf = (f"aucun contenu sous ~{rolloff:.0f} Hz : coupe de sécurité à 70 Hz "
+                    f"(F0 = {f0:.0f} Hz, marge de {f0 / 70:.1f} octave)")
+    else:
+        hpf = float(np.clip(round(f0 * 0.55 / 5) * 5, 55, 110))
+        note_hpf = f"F0 mesuré {f0:.0f} Hz → coupe à 0,55×F0"
     bands.append(Band("Coupe-bas (rumble / proximité)", hpf, 0.0, 0.707,
-                      "Low Cut 18 dB/oct", "Statique",
-                      note=f"F0 mesuré {f0:.0f} Hz → coupe placée à 0,72×F0"))
-    if m.corps["mud_index_db"] > 6 and m.zones["piece"]:
-        notes.append("Beaucoup d'énergie 220-550 Hz sous 80-160 Hz (effet carton) : "
-                     "le coupe-bas à 18 dB/oct + les coupes 200-600 Hz doivent suffire, "
-                     "inutile de monter plus haut.")
+                      "Low Cut 18 dB/oct", "Statique", note=note_hpf))
 
-    # --- 2. Corps du bas (low shelf) seulement si déficit mesuré ---
+    # --- 2. Bas-médiums : décisions relatives à F0 ---
     mud = m.corps["mud_index_db"]
-    if mud > 4.0:
-        bands.append(Band("Anti-carton (bas-médiums)", 300.0, -2.5, 1.0,
+    c_lo, c_hi = m.corps["zone_carton_hz"]
+    centre_carton = float(np.clip(round(math.sqrt(c_lo * c_hi)), 200, 900))
+    if mud > 6.0:
+        bands.append(Band("Anti-carton (bas-médiums)", centre_carton, -2.5, 1.0,
                           "Bell", "Dynamic EQ", dynamique_db=-2.5,
                           seuil_db=round(m.niveau_moyen_dbfs + 2),
-                          note="Bosse large : Dynamic EQ pour ne pas amaigrir les voyelles calmes"))
-    if m.corps["niveau_80_160_db"] - m.corps["niveau_220_550_db"] < -8.0:
-        bands.append(Band("Corps du bas (poitrine)", 130.0, 2.5, 0.7,
+                          note=f"index carton {mud:+.1f} dB entre {c_lo}-{c_hi} Hz : "
+                               "Dynamic EQ pour ne pas amaigrir les voyelles calmes"))
+    # Corps : la fondamentale est faible par rapport à la zone de présence
+    corps_gap = m.corps["niveau_corps_db"] - m.corps["niveau_1k_4k_db"]
+    if corps_gap < -14.0:
+        shelf_f = float(np.clip(round(1.2 * f0 / 5) * 5, 80, 220))
+        bands.append(Band("Corps (assise de la fondamentale)", shelf_f, 2.5, 0.7,
                           "Low Shelf", "Statique",
-                          note="Bas du spectre en retrait : +2,5 dB redonne du corps"))
+                          note=f"fondamentale {abs(corps_gap):.0f} dB sous la zone "
+                               f"1-4 kHz : +2,5 dB à 1,2×F0"))
 
     # --- 3. Résonances de pièce 200-600 Hz ---
     for b in m.zones["piece"]:
         cut = -float(np.clip(b["excess_db"] * 0.6, 1.0, 6.0))
-        dyn = b["variabilite_db"] > VARIABILITY_DYNAMIC_DB
+        dyn = b.get("delta_niveau_db", 0.0) > DELTA_NIVEAU_DYNAMIC_DB
         bands.append(Band("Anti-résonance de pièce", round(b["freq"]), cut,
                           round(min(b["q"], 9.0), 1), "Bell",
                           "Dynamic EQ" if dyn else "Statique",
                           dynamique_db=round(cut, 1) if dyn else 0.0,
                           seuil_db=round(b["seuil_bande_dbfs"]) if dyn else None,
-                          note=f"résonance +{b['excess_db']:.1f} dB, variabilité {b['variabilite_db']:.1f} dB"))
+                          note=(f"résonance +{b['excess_db']:.1f} dB sur "
+                                f"{b.get('excess_lisse_db', b['excess_db']):.1f} dB lissé / "
+                                f"{b.get('excess_harmoniques_db', b['excess_db']):.1f} dB "
+                                f"sur les harmoniques")))
 
     # --- 4. Nasalité / agressivité 1-4 kHz ---
     for b in m.zones["mediums"]:
         cut = -float(np.clip(b["excess_db"] * 0.6, 1.0, 5.0))
-        dyn = b["variabilite_db"] > VARIABILITY_DYNAMIC_DB
+        dyn = b.get("delta_niveau_db", 0.0) > DELTA_NIVEAU_DYNAMIC_DB
         bands.append(Band("Nasalité / agressivité", round(b["freq"]), cut,
                           round(min(b["q"], 8.0), 1), "Bell",
                           "Dynamic EQ" if dyn else "Statique",
                           dynamique_db=round(cut, 1) if dyn else 0.0,
                           seuil_db=round(b["seuil_bande_dbfs"]) if dyn else None,
-                          note=f"bosse +{b['excess_db']:.1f} dB, variabilité {b['variabilite_db']:.1f} dB"))
+                          note=(f"bosse +{b['excess_db']:.1f} dB ; excès "
+                                f"{b.get('excess_calme_db', 0):+.1f} dB (calme) / "
+                                f"{b.get('excess_fort_db', 0):+.1f} dB (fort)")))
 
     # --- 5. Sibilances ---
     s = m.sibilance
@@ -815,9 +896,14 @@ def render(m: Measurement, bands: list[Band], notes: list[str]) -> str:
     else:
         A("  Aucune bosse > 1,5 dB détectée : la prise est déjà équilibrée.")
     A("")
-    A(f"  Bas du spectre : 80-160 Hz = {m.corps['niveau_80_160_db']:.1f} dB  |  "
-      f"220-550 Hz = {m.corps['niveau_220_550_db']:.1f} dB  "
-      f"-> mud index {m.corps['mud_index_db']:+.1f} dB")
+    c = m.corps
+    A(f"  Corps (0,85-1,6 x F0) : {c['zone_corps_hz'][0]}-{c['zone_corps_hz'][1]} Hz = "
+      f"{c['niveau_corps_db']:.1f} dB")
+    A(f"  Carton (1,6-3,2 x F0) : {c['zone_carton_hz'][0]}-{c['zone_carton_hz'][1]} Hz = "
+      f"{c['niveau_carton_db']:.1f} dB  -> index carton {c['mud_index_db']:+.1f} dB")
+    if c.get("rolloff_bas_hz"):
+        A(f"  Contenu grave : rien d'exploitable sous ~{c['rolloff_bas_hz']:.0f} Hz "
+          f"(50-150 Hz à {c['ecart_grave_au_pic_db']:+.1f} dB du pic)")
     A(f"  Présence 2-4 kHz vs 500 Hz-1 kHz : {m.corps['presence_index_db']:+.1f} dB")
     if m.sibilance.get("freq"):
         A(f"  Sibilances 5-9 kHz : pic à {m.sibilance['freq']:.0f} Hz, "
@@ -830,6 +916,9 @@ def render(m: Measurement, bands: list[Band], notes: list[str]) -> str:
         A(f"  Air 10-14 kHz : NON MESURABLE — la source s'arrête vers "
           f"{(m.air['coupure_bande_hz'] or 0)/1000:.1f} kHz (codec). "
           f"Aucun boost d'air ne créera l'information manquante.")
+    for b in m.zones.get("ecartees_harmoniques", []):
+        A(f"  (bosse à {b['freq']:.0f} Hz écartée : {b.get('ecartee_car', 'harmonique de F0')}"
+          f" — ce n'est pas un défaut)")
     A("")
     A("-" * 78)
     A(" 2. TABLEAU DES RÉGLAGES — FABFILTER PRO-Q 4")

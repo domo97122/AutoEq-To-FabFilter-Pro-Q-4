@@ -29,7 +29,7 @@ SIBILANCE = 6800.0        # sibilance 5-9 kHz
 COUPURE_SOURCE = 7500.0   # bande limitée "codec téléphone"
 
 
-def synth_voice(defauts: bool = True) -> np.ndarray:
+def synth_voice(defauts: bool = True, f0_base: float = F0) -> np.ndarray:
     """Voix de synthèse avec défauts plantés, niveaux réalistes.
 
     Les fricatives sont calibrées 15 dB sous le niveau de voix (ordre de grandeur
@@ -48,7 +48,7 @@ def synth_voice(defauts: bool = True) -> np.ndarray:
         n = int(dur * SR)
         tt = np.arange(n) / SR
         env = np.minimum(1.0, np.minimum(tt / 0.04, (dur - tt) / 0.06))
-        f0i = F0 * (1 + 0.012 * np.sin(2 * np.pi * 4.5 * tt) + rng.uniform(-0.06, 0.06))
+        f0i = f0_base * (1 + 0.012 * np.sin(2 * np.pi * 4.5 * tt) + rng.uniform(-0.06, 0.06))
         phase = 2 * np.pi * np.cumsum(f0i) / SR
         seg = np.zeros(n)
         for h in range(1, 40):
@@ -191,6 +191,33 @@ def main() -> int:
     print(f"  [{'OK ' if ffp_ok else 'ÉCHEC'}] Preset .ffp : Low Cut en shape 2, "
           f"{len(statiques)} bandes statiques, fréquences conformes")
     results.append(ffp_ok)
+
+    # --- voix aiguë : ne jamais couper la fondamentale ---
+    print("-" * 78)
+    print(" RÉGRESSION : voix aiguë (F0 = 250 Hz) — la fondamentale ne doit pas")
+    print(" être traitée comme une résonance de pièce")
+    print("-" * 78)
+    F0_AIGU = 250.0
+    x_aigu = synth_voice(defauts=False, f0_base=F0_AIGU)
+    wav_a = Path("/tmp/voix_aigue.wav")
+    wavfile.write(str(wav_a), SR, (x_aigu * 32767).astype(np.int16))
+    ma = measure(wav_a)
+    ba, _ = design_chain(ma)
+    f0_mes = ma.f0_hz
+    proches = [b for b in ba if b.freq and abs(b.freq - f0_mes) / f0_mes < 0.10]
+    f0_ok2 = not proches
+    print(f"  [{'OK ' if f0_ok2 else 'ÉCHEC'}] F0 mesuré {f0_mes:.0f} Hz ; bandes à ±10 % : "
+          f"{[(b.freq, b.gain) for b in proches] or 'aucune'}")
+    results.append(f0_ok2)
+
+    hpf_ok2 = all(b.freq < 0.6 * f0_mes for b in ba if b.ftype.startswith("Low Cut"))
+    print(f"  [{'OK ' if hpf_ok2 else 'ÉCHEC'}] Coupe-bas sous 0,6x F0 "
+          f"({[b.freq for b in ba if b.ftype.startswith('Low Cut')]} Hz)")
+    results.append(hpf_ok2)
+
+    pas_de_shelf_bas = not any(b.ftype == "Low Shelf" and b.freq < 0.8 * f0_mes for b in ba)
+    print(f"  [{'OK ' if pas_de_shelf_bas else 'ÉCHEC'}] Pas de Low Shelf sous la fondamentale")
+    results.append(pas_de_shelf_bas)
 
     print("-" * 78)
     print(f"  {sum(results)}/{len(results)} tests réussis")
